@@ -1,383 +1,320 @@
-# Praktikum Minggu 10 — : Data Terdistribusi dengan YugabyteDB
-
+# Praktikum Minggu 04 — Konsistensi dan Replikasi pada Sistem Terdistribusi
 
 **Nama:** Arsenius Kelvin Jemudin  
 **NIM:** 255410015  
 **Kelas:** IF-1  
 **Program Studi:** Informatika  
 **Universitas:** Universitas Teknologi Digital Indonesia  
+**Sistem Operasi:** Windows 11 (Docker Desktop dengan WSL 2)
 
-## Lingkungan
+## 1. Tujuan Praktikum
 
-| Komponen | Keterangan |
-|---|---|
-| Sistem operasi | Ubuntu 24.04 di WSL 2 (Windows) |
-| Database | YugabyteDB 2025.2.3.0 (LTS) |
-| Klaster | 3 node: 127.0.0.1, 127.0.0.2, 127.0.0.3 |
-| Zona | us-east-2a, us-east-2b, us-east-2c (simulasi di satu laptop) |
+1. Memahami konsep replikasi data untuk menjaga konsistensi dan ketersediaan pada sistem terdistribusi.
+2. Mengonfigurasi *streaming replication* PostgreSQL 18 dengan satu primary dan satu replica menggunakan Docker Compose.
+3. Membuktikan bahwa perubahan data di primary direplikasi ke replica, dan bahwa replica hanya dapat dibaca.
+4. Mempraktikkan *High Availability* dengan mempromosikan replica menjadi primary ketika primary mati.
+5. Memahami replikasi *master-master* menggunakan cluster Apache Ignite 3 dengan tiga node.
 
----
-## Struktur Folder
+## 2. Struktur Folder
 
-10/
+```
+04/
 ├── README.md
-└── images/                    (screenshot 01 sampai 27b)
-
-## 1. Instalasi
-
-### 1.1 Unduh YugabyteDB
-
-```bash
-mkdir -p ~/master/dbms/yugabytedb && cd ~/master/dbms/yugabytedb
-wget https://software.yugabyte.com/releases/2025.2.3.0/yugabyte-2025.2.3.0-b149-linux-x86_64.tar.gz
+├── images/                      (screenshot hasil praktikum, 01 sampai 29)
+├── streaming-replication/
+│   ├── 00_init.sql
+│   ├── docker-compose.yaml
+│   └── env.ps1
+└── ignite/
+    ├── docker-compose.yml
+    ├── sql.zip
+    └── sql/
+        ├── schema.sql
+        ├── current_catalog.sql
+        ├── media_and_genre.sql
+        ├── tracks.sql
+        ├── ee_and_cust.sql
+        └── invoices.sql
 ```
 
-![Unduh](screenshots/01-download.png)
+## 3. Dasar Teori
 
-**Pembahasan:** `wget` mengunduh paket server versi LTS. File berukuran 479131040 byte (sekitar 457 MB) tersimpan lengkap. Versi LTS dipilih karena menekankan stabilitas dan dukungan jangka panjang.
+### 3.1 Replikasi Data
 
-### 1.2 Ekstraksi
+Replikasi adalah proses menyalin data dari satu server ke server lain sehingga beberapa salinan data tersimpan di node yang berbeda. Tujuannya adalah meningkatkan ketersediaan (*availability*), menyebarkan beban baca, dan menjaga data tetap ada ketika salah satu node gagal. Konsekuensinya, sistem harus menjaga konsistensi antarsalinan data.
 
-```bash
-tar -xvf yugabyte-2025.2.3.0-b149-linux-x86_64.tar.gz
-```
+### 3.2 Streaming Replication pada PostgreSQL
 
-![Ekstraksi](screenshots/02-ekstraksi.png)
+PostgreSQL mencatat setiap perubahan data ke dalam *Write-Ahead Log* (WAL). Pada *streaming replication*, server **primary** mengalirkan catatan WAL tersebut secara terus-menerus ke server **replica** (*standby*). Replica memutar ulang WAL sehingga datanya sama dengan primary. Replica berjalan dalam mode *recovery* sehingga hanya melayani akses baca (*read-only*). Penerapan yang dipakai di praktikum ini bersifat **asinkron** (`sync_state = async`): primary tidak menunggu konfirmasi replica sebelum menyelesaikan transaksi.
 
-**Pembahasan:** Arsip `.tar.gz` diekstrak menjadi folder `yugabyte-2025.2.3.0`. Di dalamnya ada program seperti `yugabyted`, `ysqlsh`, `yb-master`, dan `yb-tserver`.
+*Replication slot* adalah mekanisme agar primary menyimpan WAL yang belum diterima replica, sehingga replica tidak ketinggalan walaupun sempat terputus.
 
-### 1.3 Memindahkan folder
+### 3.3 High Availability
 
-```bash
-mkdir -p ~/software/dbms
-mv yugabyte-2025.2.3.0 ~/software/dbms/
-ls -la ~/software/dbms/yugabyte-2025.2.3.0/
-```
+Model primary dan replica dapat dipakai untuk *High Availability* (HA). Jika primary mati, salah satu replica dapat **dipromosikan** (`pg_promote()`) menjadi primary baru sehingga layanan baca dan tulis tetap berjalan.
 
-![Pindah folder](screenshots/03-pindah-folder.png)
+### 3.4 Replikasi Master-Master dan Apache Ignite
 
-**Pembahasan:** Program dipindahkan ke direktori khusus perangkat lunak agar terpisah dari file unduhan. `ls -la` menunjukkan folder `bin`, `lib`, `postgres`, `tools`, dan lainnya sudah ada.
+Pada replikasi master-master, semua node dapat menerima operasi baca dan tulis. Apache Ignite 3 membentuk *cluster* dari beberapa node sehingga perubahan yang dilakukan pada satu node dapat dilihat dari node lain dalam cluster yang sama.
 
-### 1.4 Membuat symlink
+## 4. Implementasi dan Hasil Pengujian
 
-```bash
-cd ~/software/dbms
-ln -s yugabyte-2025.2.3.0 yugabytedb
-ls -la yugabyte*
-```
+### 4.0 Persiapan Lingkungan
 
-![Symlink](screenshots/04-symlink.png)
+Praktikum dikerjakan di Windows, sehingga petunjuk Linux pada modul disesuaikan: Docker dijalankan melalui Docker Desktop yang memakai WSL 2.
 
-**Pembahasan:** Symlink `yugabytedb` menunjuk ke folder versi yang dipakai. Jika versi diganti, cukup symlink yang diubah, sedangkan pengaturan `PATH` tetap.
+1. **Cek virtualisasi.** Task Manager menunjukkan *Virtualization: Enabled*.
+2. **Pasang WSL 2** dengan `wsl --install` di PowerShell Administrator, lalu restart.
+3. **Pasang Docker Desktop**, lalu pastikan status *Engine running*.
+4. **Cek instalasi** dengan `docker --version`, `docker compose version`, dan `docker run hello-world`.
 
-### 1.5 Menjalankan post_install.sh
+![Virtualisasi aktif](images/01-virtualisasi.png)
 
-```bash
-cd ~/software/dbms/yugabytedb/bin
-./post_install.sh
-```
+![Instalasi WSL](images/02-wsl-install.png)
 
-![Post install](screenshots/05-post-install.png)
+![Docker Desktop berjalan](images/03-docker-desktop.png)
 
-**Pembahasan:** Skrip menyiapkan instalasi dan menguji modul kriptografi (hash, cipher, tanda tangan digital). Semua uji bernilai `Pass` dan diakhiri `INSTALL PASSED`.
+![Versi Docker](images/04-docker-versi.png)
 
-### 1.6 Mengubah ulimit
+![Docker hello-world](images/05-hello-world.png)
 
-Isi modul ditambahkan ke `/etc/security/limits.conf`, lalu WSL di-restart. Karena `ulimit -n` masih 10240, limit dinaikkan pada shell yang dipakai:
+Hasil `hello-world` menampilkan pesan "Hello from Docker!", yang menandakan Docker daemon aktif dan dapat menjalankan container.
 
-```bash
-sudo prlimit --pid $$ --nofile=1048576:1048576 --nproc=12000:12000
-ulimit -a
-```
+### 4.1 Streaming Replication PostgreSQL 18
 
-![Ulimit](screenshots/06-ulimit.png)
+#### 4.1.1 File Konfigurasi
 
-**Pembahasan:** Database membuka banyak file dan proses sekaligus, sehingga batas bawaan perlu dinaikkan. Hasil akhirnya `open files` = 1048576 dan `max user processes` = 12000. Di WSL ini `limits.conf` tidak diterapkan penuh, sehingga dipakai `prlimit`. Pengaturan `prlimit` hanya berlaku pada shell tersebut.
+Semua file dibuat di folder `C:\dev\streaming-replication` (di luar OneDrive agar *bind-mount* Docker tidak bermasalah).
 
-### 1.7 File environment
-
-```bash
-mkdir -p ~/env/bash/dbms
-echo 'export PATH="$HOME/software/dbms/yugabytedb/bin:$HOME/software/dbms/yugabytedb/postgres/bin:$HOME/software/dbms/yugabytedb/tools:$PATH"' > ~/env/bash/dbms/yugabytedb
-source ~/env/bash/dbms/yugabytedb
-yugabyted --help
-```
-
-![Env dan help](screenshots/07-env-help.png)
-
-**Pembahasan:** File env menambahkan direktori YugabyteDB ke `PATH`. Munculnya bantuan `yugabyted` menandakan perintah sudah dikenali. `source` perlu dijalankan lagi di setiap terminal baru.
-
----
-
-## 2. Membuat Klaster
-
-### 2.1 Menjalankan node 1
-
-```bash
-yugabyted start --advertise_address=127.0.0.1 --base_dir=${HOME}/var/node1 --cloud_location=aws.us-east-2.us-east-2a
-```
-
-![Start node 1](screenshots/08-node1-start.png)
-
-**Pembahasan:** Node pertama membentuk klaster baru dengan data di `~/var/node1`. Status `Running` dan `YSQL Status: Ready`. Peringatan *insecure mode* muncul karena autentikasi dan enkripsi tidak diaktifkan, yang hanya wajar untuk latihan.
-
-### 2.2 Status node 1
-
-```bash
-yugabyted status --base_dir=${HOME}/var/node1
-```
-
-![Status node 1](screenshots/09-node1-status.png)
-
-**Pembahasan:** Perintah `status` menampilkan keadaan node tanpa mengubah apa pun: status layanan, Replication Factor, alamat web UI, string koneksi, serta lokasi data dan log.
-
-### 2.3 Menjalankan node 2
-
-```bash
-yugabyted start --advertise_address=127.0.0.2 --base_dir=${HOME}/var/node2 --cloud_location=aws.us-east-2.us-east-2b --join=127.0.0.1
-```
-
-![Start node 2](screenshots/10-node2-start.png)
-
-**Pembahasan:** Opsi `--join` membuat node 2 bergabung ke klaster node 1. Universe UUID keduanya sama, artinya berada dalam satu klaster. Replication Factor masih 1.
-
-### 2.4 Status node 2
-
-```bash
-yugabyted status --base_dir=${HOME}/var/node2
-```
-
-![Status node 2](screenshots/11-node2-status.png)
-
-**Pembahasan:** Node 2 berstatus `Running` dengan alamat 127.0.0.2 dan data di `~/var/node2`. Setiap node punya direktori data sendiri.
-
-### 2.5 Menjalankan node 3
-
-```bash
-yugabyted start --advertise_address=127.0.0.3 --base_dir=${HOME}/var/node3 --cloud_location=aws.us-east-2.us-east-2c --join=127.0.0.1
-```
-
-![Start node 3](screenshots/12-node3-start.png)
-
-**Pembahasan:** Setelah node ketiga bergabung, Replication Factor menjadi **3**. Artinya setiap data disimpan dalam tiga salinan.
-
-### 2.6 Status node 3
-
-```bash
-yugabyted status --base_dir=${HOME}/var/node3
-```
-
-![Status node 3](screenshots/13-node3-status.png)
-
-**Pembahasan:** Status ini memastikan node 3 aktif di alamat 127.0.0.3 sebagai anggota klaster yang sama. Klaster 3 node sudah lengkap.
-
-### 2.7 Mengatur data placement
-
-```bash
-yugabyted configure data_placement --base_dir=${HOME}/var/node1 --fault_tolerance=zone
-```
-
-![Data placement](screenshots/14-data-placement.png)
-
-**Pembahasan:** Salinan data disebar ke zona yang berbeda. Hasilnya klaster dapat bertahan jika **satu zona gagal**. Dengan RF = 2k + 1, RF 3 mampu menoleransi k = 1 kegagalan. Perintah ini berlaku untuk seluruh klaster, meskipun dijalankan lewat node 1. Karena ketiga node ada di satu laptop, zona di sini hanya simulasi.
-
-### 2.8 Web UI
-
-Alamat: `http://localhost:15433`
-
-![Web UI](screenshots/15-web-ui.png)
-
-**Pembahasan:** Dashboard menunjukkan 3 node *running*, 0 *down*, Replication Factor 3, dan toleransi kegagalan *Availability Zone Level*. Enkripsi dan autentikasi tertulis *None* karena klaster berjalan dalam mode tidak aman.
-
----
-
-## 3. Sharding
-
-YugabyteDB memecah tabel menjadi **tablet**. Penempatan baris ditentukan oleh primary key.
-
-### 3.1 Tabel range sharding
+**`00_init.sql`** membuat user `replicator` dan slot replikasi `replication_slot` ketika primary pertama kali diinisialisasi:
 
 ```sql
-CREATE TABLE user_range (id INT, name VARCHAR(50), PRIMARY KEY(id ASC));
-INSERT INTO user_range SELECT i, 'user range ' || i FROM generate_series(1,6) i;
-SELECT * FROM user_range;
+CREATE USER replicator WITH REPLICATION ENCRYPTED PASSWORD 'replicator_password';
+SELECT pg_create_physical_replication_slot('replication_slot');
 ```
 
-![Tabel range](screenshots/16-range-tabel.png)
+**`docker-compose.yaml`** mendefinisikan dua service: `postgres_primary` (port 5432) dan `postgres_replica` (port 5433). Primary dijalankan dengan `wal_level=replica`, `hot_standby=on`, `max_wal_senders=10`, `max_replication_slots=10`, dan `hot_standby_feedback=on`. Replica menyalin data primary dengan `pg_basebackup` lalu berjalan sebagai standby. Berikut versi akhir yang dipakai (perubahan pada bagian replica dijelaskan di bagian *Kendala dan Solusi*):
 
-**Pembahasan:** `ASC` pada primary key berarti *range sharding*. Baris disimpan berurutan menurut `id`.
+```yaml
+x-postgres-common:
+  &postgres-common
+  image: postgres:18.3-alpine3.23
+  user: postgres
+  restart: always
+  healthcheck:
+    test: 'pg_isready -U zuser --dbname=zdb'
+    interval: 10s
+    timeout: 5s
+    retries: 5
 
-### 3.2 Split tablet
+services:
+  postgres_primary:
+    <<: *postgres-common
+    ports:
+      - 5432:5432
+    environment:
+      POSTGRES_USER: zuser
+      POSTGRES_DB: zdb
+      POSTGRES_PASSWORD: zpass
+      POSTGRES_HOST_AUTH_METHOD: "scram-sha-256\nhost replication replicator 0.0.0.0/0 md5"
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    command: |
+      postgres
+      -c wal_level=replica
+      -c hot_standby=on
+      -c max_wal_senders=10
+      -c max_replication_slots=10
+      -c hot_standby_feedback=on
+    volumes:
+      - ./00_init.sql:/docker-entrypoint-initdb.d/00_init.sql
+
+  postgres_replica:
+    <<: *postgres-common
+    ports:
+      - 5433:5432
+    environment:
+      PGUSER: replicator
+      PGPASSWORD: replicator_password
+      PGDATA: /var/lib/postgresql/18/docker
+    command: |
+      bash -c "
+      if [ ! -s /var/lib/postgresql/18/docker/PG_VERSION ]; then
+        until pg_basebackup --pgdata=/var/lib/postgresql/18/docker -R --slot=replication_slot --host=postgres_primary --port=5432 -X stream; do
+          echo 'pg_basebackup failed. Retrying in 5 seconds ...'
+          sleep 5
+        done
+        echo 'Backup done, starting replica...'
+        chmod 0700 /var/lib/postgresql/18/docker
+      else
+        echo 'Data directory already exists, skipping pg_basebackup...'
+      fi
+      postgres
+      "
+    depends_on:
+      - postgres_primary
+```
+
+**`env.ps1`** adalah versi PowerShell dari `env.sh` pada modul (Windows tidak memakai `sudo`). File ini mendefinisikan fungsi singkat: `dcu` (`docker compose up -d`), `dcd` (`docker compose down`), `dps` (`docker ps`), `dlr` dan `dlp` (log replica dan primary), serta `der` dan `dep` (masuk ke container).
+
+![Struktur file](images/06-file-struktur.png)
+
+![Validasi konfigurasi compose](images/06c-compose-config.png)
+
+`docker compose config --quiet` tidak menampilkan apa pun, artinya sintaks `docker-compose.yaml` valid.
+
+#### 4.1.2 Menjalankan Primary dan Replica
+
+Setelah alias diaktifkan (`. .\env.ps1`), kedua server dijalankan dengan `dcu`. Pada pertama kali, image `postgres:18.3-alpine3.23` diunduh, lalu network dan dua container dibuat. Status container dicek dengan `dps`, dan kedua container berstatus **healthy**.
+
+![docker compose up](images/07-compose-up.png)
+
+![docker ps](images/08-docker-ps.png)
+
+Log replica (`dlr`) menunjukkan replica menunggu primary siap, lalu `pg_basebackup` berhasil, replica masuk mode standby, dan mulai menerima WAL dari primary. Beberapa baris `pg_basebackup failed. Retrying in 5 seconds` di awal wajar karena replica menunggu primary selesai dinyalakan.
+
+![Log replica](images/09-log-replica.png)
+
+#### 4.1.3 Pengujian Replikasi
+
+**Status replikasi di primary.** Query `SELECT * FROM pg_stat_replication;` menampilkan satu koneksi dari user `replicator` (`application_name = walreceiver`) dengan `client_addr` **172.18.0.3**, yaitu container replica. Kolom `state` bernilai `streaming`, dan nilai `sent_lsn`, `write_lsn`, `flush_lsn`, serta `replay_lsn` sama (**0/304B538**), sehingga replica tidak tertinggal dari primary. Nilai `sync_state = async` menunjukkan replikasi asinkron.
+
+![pg_stat_replication](images/10-pg-stat-replication.png)
+
+**Slot replikasi.** Query `SELECT * FROM pg_replication_slots;` menampilkan slot fisik `replication_slot` dengan `active = t`. Nilai `active_pid` sama dengan `pid` walreceiver pada `pg_stat_replication`, sehingga slot ini sedang dipakai replica. `wal_status = reserved` berarti WAL yang dibutuhkan masih tersimpan di primary.
+
+![pg_replication_slots](images/11-pg-replication-slots.png)
+
+**Status replica.** Query `SELECT pg_is_in_recovery();` pada replica bernilai `t` (true). Artinya server ini berjalan dalam mode standby yang hanya menerima data dari primary dan melayani akses baca.
+
+![pg_is_in_recovery pada replica](images/12-replica-in-recovery.png)
+
+**Percobaan manipulasi data.** Untuk melihat efek replikasi, dibuat tabel di primary dan hasilnya diperiksa di replica.
+
+*Sebelum tabel dibuat*, perintah `\dt` di replica dan di primary sama-sama menampilkan "Did not find any tables."
+
+![Replica sebelum tabel](images/13-replica-sebelum-tabel.png)
+
+![Primary sebelum tabel](images/14-primary-sebelum-tabel.png)
+
+*Di primary*, dibuat tabel `testrep` dan diisi dua baris:
 
 ```sql
-CREATE TABLE users (user_id INT, username VARCHAR, PRIMARY KEY(user_id ASC)) SPLIT AT VALUES ((3), (6), (9));
-INSERT INTO users SELECT i, 'user ' || i FROM generate_series(1,6) i;
-SELECT * FROM yb_table_properties('user_range'::regclass);
-SELECT * FROM yb_table_properties('users'::regclass);
+CREATE TABLE testrep (first INT, second VARCHAR(15));
+INSERT INTO testrep (first, second) VALUES (21, 'Test pertama');
+INSERT INTO testrep (first, second) VALUES (23, 'Test ke dua');
+SELECT * FROM testrep;
 ```
 
-![Split](screenshots/17-range-split.png)
+![Membuat tabel di primary](images/15-primary-buat-tabel.png)
 
-**Pembahasan:** `user_range` hanya memiliki **1 tablet**, sedangkan `users` memiliki **4 tablet**. Nilai pada `SPLIT AT` adalah batas awal tablet berikutnya, sehingga pembagiannya: `user_id < 3`, 3 sampai 5, 6 sampai 8, dan `>= 9`.
+*Di replica*, tabel `testrep` beserta kedua barisnya muncul tanpa pernah dibuat di replica. Ini membuktikan perubahan di primary direplikasi otomatis melalui streaming WAL.
 
-### 3.3 Range: semua baris
+![Replica setelah tabel dibuat](images/16-replica-sesudah-tabel.png)
 
-```sql
-EXPLAIN (ANALYZE, DIST, COSTS OFF) SELECT * FROM user_range;
+*Uji tulis ke replica.* Perintah `INSERT INTO testrep (first, second) VALUES (99, 'Dari replica');` di replica ditolak dengan error `cannot execute INSERT in a read-only transaction`. Replica berada dalam mode recovery sehingga penulisan hanya dapat dilakukan lewat primary.
+
+![Replica read-only](images/17-replica-read-only.png)
+
+#### 4.1.4 High Availability
+
+Skenario: primary mati, lalu replica dipromosikan menjadi primary baru.
+
+1. **Primary dimatikan** dengan `docker compose stop postgres_primary`. Container primary berstatus *Stopped*, sedangkan replica masih berjalan.
+
+![Primary dimatikan](images/18-primary-down.png)
+
+2. **Replica dipromosikan.** Di replica, `SELECT pg_is_in_recovery();` bernilai `t`. Setelah `SELECT pg_promote();` (hasil `t`), pemeriksaan ulang `pg_is_in_recovery()` bernilai `f`. Artinya server tersebut keluar dari mode recovery dan kini berfungsi sebagai primary yang dapat menerima operasi baca dan tulis.
+
+![Replica dipromosikan](images/19-replica-promote.png)
+
+3. **Seluruh container dimatikan** dengan `dcd`, dan `dps` menampilkan daftar kosong.
+
+![Semua container dihentikan](images/20-all-containers-stopped.png)
+
+Dengan cara ini layanan database tetap tersedia walaupun primary awal mati. Karena replikasi bersifat asinkron, data yang belum sempat diterima replica saat primary mati berpotensi hilang.
+
+### 4.2 Replikasi Master-Master dengan Apache Ignite 3
+
+Pada bagian ini dibuat cluster Apache Ignite 3.1.0 dengan tiga node (`node1`, `node2`, `node3`) memakai Docker Compose. Port REST administratif node-node tersebut adalah **10300**, **10301**, dan **10302**, sedangkan port koneksi aplikasi adalah **10800** sampai **10802**. File `docker-compose.yml` dan `sql.zip` diambil dari dokumentasi Apache Ignite 3. Pada modul tertulis Ignite 3.0.0 di beberapa perintah, tetapi gambar dan alias memakai 3.1.0, sehingga yang dipakai adalah **3.1.0**.
+
+**Inisialisasi cluster.** Setelah ketiga node berjalan, Ignite CLI dijalankan dan terhubung ke `http://localhost:10300`. Cluster diinisialisasi dengan:
+
+```
+cluster init --name=ignite3 --metastorage-group=node1,node2,node3
 ```
 
-![Range semua](screenshots/18-range-explain-all.png)
+Hasil `cluster status` menunjukkan nama cluster `ignite3`, jumlah node **3**, dan status **active**. Setelah cluster aktif, semua perubahan yang dikerjakan pada satu node direplikasi ke node lain dalam cluster yang sama.
 
-**Pembahasan:** Tanpa filter, dipakai **Seq Scan**. Keenam baris dibaca dengan 1 read request.
+![Cluster Ignite terinisialisasi](images/21-ignite-cluster-initialized.png)
 
-### 3.4 Range: satu baris
+**Menjalankan SQL.** File SQL dari `sql.zip` di-*mount* ke container (`/opt/ignite/sql`) dan dijalankan di node 1 dengan `sql --file=...`. Urutannya: `schema.sql` (membuat skema dan tabel), lalu `current_catalog.sql`, `media_and_genre.sql`, `tracks.sql`, `ee_and_cust.sql`, dan `invoices.sql` (mengisi data).
 
-```sql
-EXPLAIN (ANALYZE, DIST, COSTS OFF) SELECT * FROM user_range WHERE id=1;
-```
+![Skema dijalankan](images/22-ignite-schema-executed.png)
 
-![Range satu](screenshots/19-range-explain-satu.png)
+![Memuat data SQL](images/23-ignite-load-sql-data.png)
 
-**Pembahasan:** Dipakai **Index Scan** pada primary key, dan hanya **1 baris** yang dipindai. `Catalog Read Requests` bernilai 39 karena ini query pertama di sesi baru, sehingga metadata perlu dimuat.
+Query `SELECT * FROM system.tables WHERE schema = 'PUBLIC';` menampilkan tabel-tabel yang dibuat (antara lain `ALBUM`, `ARTIST`, `TRACK`, `CUSTOMER`, `EMPLOYEE`, `INVOICE`, `INVOICELINE`, `GENRE`, `MEDIATYPE`, `PLAYLIST`, dan `PLAYLISTTRACK`), masing-masing berada pada zona `CHINOOK` atau `CHINOOKREPLICATED`.
 
-### 3.5 Range: rentang nilai
+![Tabel yang dibuat](images/24-ignite-tables-created.png)
 
-```sql
-EXPLAIN (ANALYZE, DIST, COSTS OFF) SELECT * FROM user_range WHERE id>2 AND id<6;
-```
+**Pengecekan di node lain.** Data yang dimasukkan lewat node 1 (`localhost:10300`) diperiksa dengan terhubung ke node lain.
 
-![Range rentang](screenshots/20-range-explain-range.png)
+- **Node 2 (`localhost:10301`).** `SELECT COUNT(*) FROM Invoice;` menghasilkan **[isi, mis. 412]** baris, dan query ringkasan penjualan bulanan juga menghasilkan data.
 
-**Pembahasan:** Hanya **3 baris** yang dipindai, sama dengan jumlah hasil. Karena data berurutan, database langsung membaca bagian yang sesuai.
+![Jumlah invoice di node 2](images/25-ignite-node2-invoice-count.png)
 
-### 3.6 Tabel split: satu baris
+![Ringkasan penjualan bulanan di node 2](images/26-ignite-node2-monthly-sales.png)
 
-```sql
-EXPLAIN (ANALYZE, DIST, COSTS OFF) SELECT * FROM users WHERE user_id=1;
-```
+- **Node 3 (`localhost:10302`).** Hasilnya sama dengan node 2.
 
-![Split satu](screenshots/21-split-explain-satu.png)
+![Jumlah invoice di node 3](images/27-ignite-node3-invoice-count.png)
 
-**Pembahasan:** Pada tabel dengan 4 tablet, **Index Scan** hanya memindai 1 baris dengan 1 read request. Primary key menentukan tablet yang perlu dituju.
+![Ringkasan penjualan bulanan di node 3](images/28-ignite-node3-monthly-sales.png)
 
-### 3.7 Tabel hash sharding
+Jumlah invoice dan hasil query analitik di node 2 dan node 3 sama dengan data yang dimasukkan lewat node 1. Ini menunjukkan bahwa seluruh node berisi data yang sama, sehingga replikasi master-master pada cluster Apache Ignite 3.1.0 berfungsi.
 
-```sql
-CREATE TABLE user_hash (id INT, name VARCHAR, PRIMARY KEY(id HASH));
-INSERT INTO user_hash SELECT i, 'user hash ' || i FROM generate_series(1,6) i;
-SELECT * FROM user_hash;
-```
+Terakhir, seluruh node dimatikan dengan `dcd`.
 
-![Tabel hash](screenshots/22-hash-tabel.png)
+![Semua node Ignite dihentikan](images/29-ignite-all-nodes-stopped.png)
 
-**Pembahasan:** Baris ditempatkan berdasarkan nilai hash dari `id`, sehingga urutan hasilnya tampak acak: 5, 1, 6, 4, 2, 3.
+## 5. Kendala dan Solusi
 
-### 3.8 Hash: semua baris
+**1. Docker Desktop menampilkan "Virtual Machine Platform is not enabled".** Fitur *Virtual Machine Platform* sudah diaktifkan oleh `wsl --install`, tetapi baru berlaku setelah Windows di-*restart*. Solusinya: restart Windows (bukan hanya menutup Docker Desktop), lalu buka kembali Docker Desktop.
 
-```sql
-EXPLAIN (ANALYZE, DIST, COSTS OFF) SELECT * FROM user_hash;
-```
+<!-- Jika file screenshot ada, hapus tanda komentar pada baris di bawah.
+![Error Virtual Machine Platform](images/03a-docker-error-vmp.png)
+-->
 
-![Hash semua](screenshots/23-hash-explain-all.png)
+**2. Skrip `env.ps1` tidak dapat dijalankan** (*running scripts is disabled on this system*). PowerShell memblokir skrip secara default. Solusinya: `Set-ExecutionPolicy -Scope Process Bypass`, yang hanya berlaku di jendela PowerShell yang sedang dipakai.
 
-**Pembahasan:** Dipakai **Seq Scan** yang membaca seluruh 6 baris. `Storage Read Requests` tercatat 1.
+<!-- Jika file screenshot ada, hapus tanda komentar pada baris di bawah.
+![Error execution policy](images/06d-error-execution-policy.png)
+-->
 
-### 3.9 Hash: satu baris
+**3. Container replica berstatus `unhealthy` setelah Docker dijalankan ulang.** Log replica menampilkan `pg_basebackup: error: directory "/var/lib/postgresql/18/docker" exists but is not empty` yang berulang. Penyebabnya, command replica pada modul selalu menjalankan `pg_basebackup`, padahal folder data sudah berisi hasil backup sebelumnya ketika container menyala kembali (`restart: always`). `pg_basebackup` menolak folder yang tidak kosong, sehingga PostgreSQL replica tidak pernah dijalankan.
 
-```sql
-EXPLAIN (ANALYZE, DIST, COSTS OFF) SELECT * FROM user_hash WHERE id=1;
-```
+Solusinya, command replica diubah agar `pg_basebackup` hanya dijalankan jika file `PG_VERSION` belum ada. Jika data sudah ada, PostgreSQL langsung dijalankan sebagai standby. Setelah perbaikan, log menampilkan `Data directory already exists, skipping pg_basebackup...`, lalu `entering standby mode` dan `started streaming WAL from primary`, dan replica kembali berstatus healthy.
 
-![Hash satu](screenshots/24-hash-explain-satu.png)
+<!-- Jika file screenshot ada, hapus tanda komentar pada baris di bawah.
+![Replica unhealthy](images/06e-replica-unhealthy.png)
 
-**Pembahasan:** Dipakai **Index Scan** dan hanya 1 baris dipindai. Nilai hash dari `id` langsung menunjuk ke tablet tempat baris tersebut.
+![Log error pg_basebackup](images/06f-log-replica-error.png)
+-->
 
-### 3.10 Hash: rentang nilai
+![Replica setelah diperbaiki](images/06g-replica-diperbaiki.png)
 
-```sql
-EXPLAIN (ANALYZE, DIST, COSTS OFF) SELECT * FROM user_hash WHERE id>2 AND id<6;
-```
+## 6. Kesimpulan
 
-![Hash rentang](screenshots/25-hash-explain-range.png)
+1. Streaming replication PostgreSQL mengalirkan WAL dari primary ke replica secara terus-menerus, dan hasilnya terlihat pada `pg_stat_replication` (`state = streaming`) serta tabel yang dibuat di primary muncul otomatis di replica.
+2. Replica berjalan dalam mode recovery sehingga hanya melayani akses baca, dan penulisan langsung ke replica ditolak.
+3. Primary yang mati dapat digantikan dengan mempromosikan replica memakai `pg_promote()`. Karena replikasi bersifat asinkron, ada risiko kehilangan data yang belum diterima replica.
+4. Pada cluster Apache Ignite 3 dengan tiga node, data yang dimasukkan lewat satu node dapat dibaca dari node lain, sehingga replikasi master-master berfungsi.
+5. Penggunaan Docker Compose mempermudah pembuatan lingkungan replikasi, tetapi konfigurasi perlu memperhatikan keadaan container saat dijalankan ulang, seperti terlihat pada kendala `pg_basebackup`.
 
-**Pembahasan:** Hasilnya 3 baris, tetapi **6 baris** dipindai lalu disaring (`Storage Filter`). Hash tidak menjaga urutan, sehingga kurang cocok untuk query rentang.
+## 7. Referensi
 
-### Perbandingan (jumlah baris yang dipindai)
-
-| Query | Range sharding | Hash sharding |
-|---|---|---|
-| Semua baris | 6 | 6 |
-| `id=1` | 1 | 1 |
-| `id>2 AND id<6` | **3** | **6** |
-
-Range sharding lebih efisien untuk query rentang. Untuk pencarian satu primary key, keduanya sama efisien. Waktu eksekusi tidak dibandingkan karena data hanya 6 baris.
-
----
-
-## 4. Shutdown
-
-```bash
-yugabyted stop --base_dir=${HOME}/var/node3
-yugabyted stop --base_dir=${HOME}/var/node2
-yugabyted stop --base_dir=${HOME}/var/node1
-```
-
-![Shutdown](screenshots/26-shutdown.png)
-
-**Pembahasan:** Setiap node dihentikan sesuai `base_dir` masing-masing. `stop` hanya mematikan proses dan tidak menghapus data. Penghapusan data memakai perintah `destroy`.
-
----
-
-## 5. Sertifikasi Yugabyte University
-
-Jalur yang diambil: **Basics of Distributed SQL**.
-
-![Daftar kredensial](screenshots/27-sertifikat.png)
-
-**Pembahasan:** Empat kredensial diperoleh pada 10 Desember 2026: *Introduction to Distributed SQL*, *Introduction to YugabyteDB*, *YugabyteDB Managed Basics*, dan *Basics of Distributed SQL Exam*.
-
-![Sertifikat ujian](screenshots/27a-sertifikat-exam.png)
-
-**Pembahasan:** Ujian *Practitioner: Basics of Distributed SQL* lulus dengan nilai 90% (18 dari 20 soal, batas lulus 80%). Kredensial berlaku sampai 9 Desember 2028.
-
----
-
-## 6. Kendala dan Solusi
-
-| Kendala | Penyebab | Solusi |
-|---|---|---|
-| `&&` ditolak | Perintah Linux dijalankan di Windows PowerShell 5.1 | Masuk ke Ubuntu dengan `wsl -d Ubuntu-24.04` |
-| `ulimit -n` hanya 10240 | `limits.conf` tidak diterapkan penuh di WSL | Memakai `prlimit` |
-| `Database failed to start` | Locale `en_US.UTF-8` belum ada sehingga `initdb` gagal | `sudo locale-gen en_US.UTF-8`, lalu `destroy` dan `start` ulang |
-| `Timed out waiting kResponseSent` | Belum diketahui, ketiga node tetap sehat | Dicoba lagi dengan sesi `ysqlsh` baru dan berhasil |
-
-## 7. Kesimpulan
-
-Praktikum ini berhasil membangun klaster YugabyteDB 3 node dengan Replication Factor 3 dan toleransi kegagalan satu zona. Pemilihan metode sharding memengaruhi jumlah data yang dibaca: range sharding unggul untuk query rentang, sedangkan hash sharding cocok untuk pencarian berdasarkan satu kunci.![01-download](images/01-download.png)
-![02-ekstraksi](images/02-ekstraksi.png)
-![03-pindah-folder](images/03-pindah-folder.png)
-![04-symlink](images/04-symlink.png)
-![05-post-install](images/05-post-install.png)
-![06-ulimit](images/06-ulimit.png)
-![07-env-help](images/07-env-help.png)
-![08-node1-start](images/08-node1-start.png)
-![09-node1-status](images/09-node1-status.png)
-![10-node2-start](images/10-node2-start.png)
-![11-node2-status](images/11-node2-status.png)
-![12-node3-start](images/12-node3-start.png)
-![13-node3-status](images/13-node3-status.png)
-![14-data-placement](images/14-data-placement.png)
-![15-web-ui](images/15-web-ui.png)
-![16-range-tabel](images/16-range-tabel.png)
-![17-range-split](images/17-range-split.png)
-![18-range-explain-all](images/18-range-explain-all.png)
-![19-range-explain-satu](images/19-range-explain-satu.png)
-![20-range-explain-range](images/20-range-explain-range.png)
-![21-split-explain-satu](images/21-split-explain-satu.png)
-![22-hash-tabel](images/22-hash-tabel.png)
-![23-hash-explain-all](images/23-hash-explain-all.png)
-![24-hash-explain-satu](images/24-hash-explain-satu.png)
-![25-hash-explain-range](images/25-hash-explain-range.png)
-![26-shutdown](images/26-shutdown.png)
-![27a-sertifikat-exam](images/27a-sertifikat-exam.png)
-![27b-sertifikat-associate](images/27b-sertifikat-associate.png)
+1. Materi Praktikum Sistem Terdistribusi dan Terdesentralisasi, Modul 04: Konsistensi dan Replikasi pada Sistem Terdistribusi.
+2. Eremeykin, "How to set up single primary PostgreSQL replication with Docker Compose". https://medium.com/@eremeykin/how-to-setup-single-primary-postgresql-replication-with-docker-compose-98c48f233bbf
+3. Dokumentasi PostgreSQL, *High Availability, Load Balancing, and Replication*. https://www.postgresql.org/docs/current/high-availability.html
+4. Dokumentasi Apache Ignite 3. https://ignite.apache.org/docs/ignite3/latest/index
+5. Dokumentasi Docker Compose. https://docs.docker.com/compose/
